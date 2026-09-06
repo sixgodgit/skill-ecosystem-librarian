@@ -5,7 +5,7 @@ description: >
   将 Hermes Agent 技能生态组织为四层架构（热气层/常驻层/种子库/隔离层），
   负责分类上架、索引维护、定期轮转和借阅管理。
   以目录管理员而非法官的身份维护生态健康。
-version: 2.0.0
+version: 4.1.0
 author: Hermes Agent + GPT + 老大
 category: autonomous-ai-agents
 license: MIT
@@ -15,6 +15,7 @@ triggers:
   - 需要分析技能生态的健康状况
   - 用户提供评估 JSON
   - "skill ecology librarian"
+  - 每个用户任务开始前的技能召回前置
 prerequisites:
   commands: [python3]
 metadata:
@@ -23,7 +24,7 @@ metadata:
     related_skills: [hermes-agent-skill-authoring, writing-plans]
 ---
 
-# 技能生态图书馆管理 Skill Ecology Librarian v2.0
+# 技能生态图书馆管理 Skill Ecology Librarian v4.1
 
 ## 第一原则
 
@@ -96,13 +97,29 @@ v2.0 是**图书管理员**（Librarian）— 分类上架，决定书放在哪�
 | delete_candidate (危险) | 🔒 隔离层 | 危险但保留知识 |
 | delete_candidate (重复) | 🌱 种子库 + 合并标记 | 重复但保留为历史记录 |
 
-### 步骤 3：随机轮转（反熵减机制）
+### 步骤 3：任务级召回（必须执行）
+
+分类只决定是否预加载，不能决定技能是否可发现。每个用户任务开始前，必须先对完整档案执行一次上下文召回：
+
+```bash
+python3 scripts/canon_archive.py --state .canon/archive.json \
+  preflight "当前任务描述" --selected "已经计划使用的技能"
+```
+
+召回范围必须包含 `hot`、`normal`、`seed_bank` 和 `archive`。命中种子库或归档深冻技能时：
+
+1. 记录 `missed_opportunity`（如果它本应被使用但计划中没有它）。
+2. 高置信命中自动调用 `resurrect`，将技能放入 `normal` 观察态，默认观察 7 天。
+3. 任务结束调用 `outcome`；成功留在常驻层，失败回退到复活前的层级。
+4. 隔离层只返回“需要授权”的候选，禁止自动加载。
+
+### 步骤 4：主动轮转（反熵减机制）
 
 每次评估时执行以下轮转：
-- 从种子库随机抽取 1-2 个技能，放回常驻层观察
+- 从种子库和归档深冻层按独特性、潜在价值、休眠时长排序，跨领域抽取最多5个技能，放回常驻层观察
 - 从隔离层检查是否有技能可降级（重复借阅率过高则考虑保留）
 
-### 步骤 4：输出格式
+### 步骤 5：输出格式
 
 ```json
 {
@@ -140,6 +157,8 @@ v2.0 是**图书管理员**（Librarian）— 分类上架，决定书放在哪�
 - `borrow_count`: 从隔离层调用次数（审计用）
 - `merge_target`: 如果合并到其他技能，填主版本的 skill_name
 
+完整档案字段、召回评分和失败回退规则见 `docs/archive-and-revival.md`。运行时档案默认保存到 `.canon/archive.json`，技能重新分类时不得覆盖其中的使用统计、遗漏记录和复活历史。
+
 ## 四层行为对照表
 
 | 行为 | 🚀 热气层 | 📚 常驻层 | 🌱 种子库 | 🔒 隔离层 |
@@ -155,18 +174,17 @@ v2.0 是**图书管理员**（Librarian）— 分类上架，决定书放在哪�
 ## 脚本工具
 
 ```bash
-# v2.0 图书管理员模式
-python3 scripts/librarian_process.py \
-  --input assessment.json \
-  --output classification.json \
-  --mode librarian
+# v4.1 持久化档案模式
+python3 scripts/canon_archive.py \
+  --state .canon/archive.json \
+  import --input assessment.json
 ```
 
 脚本执行：
-1. 读取输入 JSON
-2. 按四层分类逻辑重新映射
-3. 执行随机轮转（种子库→常驻层）
-4. 输出纯净 JSON，包含 `librarian_layer` 字段
+1. 读取输入 JSON 并保留完整技能元数据
+2. 把分类结果合并进持久化档案，不覆盖使用统计和复活历史
+3. 每个任务前对全部层级执行上下文召回
+4. 记录复活、遗漏、借阅和执行结果，供下一轮复兴使用
 
 ## Consistency Checks
 
@@ -225,7 +243,8 @@ v2.1 的 ChromaDB 依赖已移除。技能评估历史改为通过原生 memory 
 
 ## 版本历史
 
-- **v3.0** (当前): 记忆系统集成 — 移除 ChromaDB 强依赖，改用原生 memory + 沙漏织线。每周 cron job 自动化。
+- **v4.1** (当前): 持久化技能档案、任务级上下文召回、即时复活、遗漏审计和观察期回退。
+- **v3.0** (历史): 记忆系统集成 — 移除 ChromaDB 强依赖，改用原生 memory + 沙漏织线。每周 cron job 自动化。
 - **v2.1**: 集成 ChromaDB 语义记忆，支持技能评估历史的向量搜索
 - **v2.0**: 从 Gardener 升级为 Librarian。四层架构。不再有"删除"，只有分类和轮转。
 - **v1.0** (已归档): Gardener 版本。以"园丁"角色做判断。见 references/v1-legacy.md。
@@ -239,5 +258,5 @@ v2.1 的 ChromaDB 依赖已移除。技能评估历史改为通过原生 memory 
 | `references/video-storyboard.md` | 24段×15秒视频分镜脚本（即梦AI格式），讲述图书管理员完整叙事 |
 | `references/video-script-philosophy.md` | 叙事脚本备份（6幕文本版） |
 | `references/golden-quotes.md` | 创始对话金句集（6幕 + 附录，含所有模型和参与者的核心语录） |
-| `scripts/librarian_process.py` | v2.0 四层分类 + 随机轮转脚本 |
+| `scripts/canon_archive.py` | v4.1 持久化档案、上下文召回与复活脚本 |
 | `scripts/gardener_process.py` | v1.0 遗留脚本（只读归档） |

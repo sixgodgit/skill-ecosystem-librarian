@@ -6,6 +6,17 @@
 
 Hermes Skill Ecosystem Librarian v4.0 是技能生态系统的高级管理模块。基于多模型深度分析（Claude/DeepSeek/Qwen/GPT 四模型哲学讨论），从 v3.0 的静态四层架构演进为**动态标签+柔性分层+主动活化**的韧性生态系统。
 
+## v4.1 档案运行时修正
+
+本文件中的 v4.0 类为设计模型；可执行的持久化实现位于 `scripts/canon_archive.py`。从 v4.1 开始，归档技能必须保留在统一档案中，并参与每次任务的上下文召回：
+
+```python
+preflight = archive.preflight(task, selected=planned_skills)
+candidates = preflight["candidates"]
+```
+
+这修正了旧版“仅周期随机复兴”和“归档后从结果中消失”两个问题。归档仅释放运行时加载成本，不移除发现能力；复活后的技能进入 `normal` 观察态，不会因为一次命中直接进入 `hot`。协议、档案结构和失败回退规则见 `docs/archive-and-revival.md`。
+
 ### v4.0 核心改进（vs v3.0）
 
 | 维度 | v3.0 | v4.0 |
@@ -428,7 +439,7 @@ class SkillEcosystemLibrarianV4:
             # 归档深冻
             if layer == "archive":
                 self.archive.freeze(skill)
-                continue
+                # 归档技能仍必须出现在报告和档案索引中，不能丢失发现能力。
 
             # 生成辩护（隔离层）
             defense = None

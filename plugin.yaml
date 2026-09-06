@@ -1,0 +1,12 @@
+name: canon-revival
+version: "4.1.0"
+description: Persistent Canon skill archive, task preflight recall, and fail-closed skill loading gate.
+author: sixgod
+kind: standalone
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - on_skill_lifecycle
+  - post_llm_call
+  - on_session_end

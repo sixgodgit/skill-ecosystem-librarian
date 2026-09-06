@@ -150,6 +150,28 @@ class CommunityGovernance:
 输出报告
 ```
 
+## 任务运行时数据流 v4.1
+
+评估周期之外，每个任务还必须经过一个常驻的轻量召回前置。它只读取档案元数据，不加载全部技能正文：
+
+```text
+用户任务
+    ↓
+Canon preflight（全量层级元数据召回）
+    ↓
+命中 hot/normal → 返回可加载技能
+命中 seed/archive → 复活到 normal 观察态 → 返回可加载技能
+命中 isolation → 返回待授权候选，不自动执行
+    ↓
+技能执行
+    ↓
+记录 borrow + outcome + missed_opportunity
+    ↓
+观察期结束：成功留在 normal，失败回到 previous_layer
+```
+
+这条路径解决了“分类后技能不可见”的问题。`hot` 层只负责低延迟，不再承担全量发现职责；全量发现由 `.canon/archive.json` 的索引承担。
+
 ## vs v3.0 架构对比
 
 | 维度 | v3.0 | v4.0 |

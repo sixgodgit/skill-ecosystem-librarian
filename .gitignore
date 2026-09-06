@@ -26,3 +26,6 @@ temp/
 *.pyc
 *.pyo
 __pycache__/
+
+# Canon 运行时档案
+.canon/
