@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
@@ -13,12 +15,12 @@ try:
     # Relative first: Hermes loads this plugin under the hermes_plugins.<slug>
     # namespace (its loader sets __path__), so the package-relative import
     # resolves there.
-    from .scripts.canon_archive import CanonArchive
+    from .scripts.semantic_recall import SemanticArchive
 except ImportError:
     # Absolute fallback: when __init__.py is imported standalone (bare module,
     # no parent package) — e.g. `python -m pytest` collecting from the repo
     # root, or ad-hoc `importlib` loads — resolve `scripts` off sys.path.
-    from scripts.canon_archive import CanonArchive
+    from scripts.semantic_recall import SemanticArchive
 
 
 LOGGER = logging.getLogger("canon-revival")
@@ -67,19 +69,110 @@ class CanonHermesRuntime:
     def __init__(self, ctx: Any):
         configured = ctx.get_config("state_path", "")
         self.path = Path(configured).expanduser() if configured else _hermes_home() / "canon" / "archive.json"
-        self.archive = CanonArchive(self.path)
+        self.archive = SemanticArchive(self.path)
         self.lock = threading.RLock()
         self.turns: Dict[str, Dict[str, Any]] = {}
+        self._restore: Any = None
+        self._last_mtime: Any = None
+
+    def _restore_fn(self) -> Any:
+        """Lazy-import Hermes' native restore_skill once (False when unavailable)."""
+        if self._restore is None:
+            try:
+                from tools.skill_usage import restore_skill
+                self._restore = restore_skill
+            except Exception:
+                self._restore = False
+        return self._restore
+
+    def _ensure_live(self, name: str) -> bool:
+        """Move a loadable skill out of skills/.archive/ so skill_view can resolve it.
+
+        The archive ledger and the filesystem drift independently: the curator
+        physically moves cold skills under .archive/, while the Canon ledger
+        marks them 'load'. restore_skill() no-ops (returns False) when the skill
+        is already live, so this is safe to call for every load candidate.
+        """
+        fn = self._restore_fn()
+        if not fn:
+            return False
+        ok = False
+        try:
+            ok, msg = fn(name)
+            if ok:
+                LOGGER.info("canon restore_skill: %s", msg)
+        except Exception:
+            LOGGER.debug("canon restore_skill failed for %s", name, exc_info=True)
+        # Always attempt re-nest: fixes both freshly-restored (flat) and
+        # previously flat-restored skills; no-ops when already nested/absent.
+        self._nest_by_category(name)
+        return bool(ok)
+
+    def _frontmatter_category(self, name: str) -> str:
+        """Read the skill's category from frontmatter (top-level ``category:`` or
+        nested ``metadata.hermes.category``)."""
+        try:
+            path = _hermes_home() / "skills" / name / "SKILL.md"
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+        for match in re.finditer(r"(?m)^\s*category:\s*[\"']?([^\"'\n#]+)", text):
+            return match.group(1).strip()
+        return ""
+
+    def _nest_by_category(self, name: str) -> None:
+        """restore_skill restores to a flat ``skills/<name>/``, but prompt_builder
+        derives the category from the path (skills/<category>/<name>/ -> category,
+        skills/<name>/ -> the skill's own name). Re-nest under the frontmatter
+        category so the index gets the right category instead of a self-named one."""
+        try:
+            skills_dir = _hermes_home() / "skills"
+            flat = skills_dir / name
+            if not (flat / "SKILL.md").exists():
+                return
+            category = self._frontmatter_category(name)
+            if not category:
+                rec = self.archive.data.get("skills", {}).get(name, {})
+                category = str(rec.get("metadata", {}).get("category", "") or "").strip()
+            if (
+                not category
+                or category in ("general", "uncategorized")
+                or category.startswith(".")
+                or any(ch in category for ch in ("/", "\\", ".."))
+            ):
+                return
+            target_dir = skills_dir / category
+            target = target_dir / name
+            if target == flat or target.exists():
+                return
+            target_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(flat), str(target))
+            LOGGER.info("canon re-nested %s -> skills/%s/%s", name, category, name)
+        except Exception:
+            LOGGER.debug("canon re-nest failed for %s", name, exc_info=True)
+
+    def _reload_if_stale(self) -> None:
+        """Reload the archive when an external process (e.g. the scheduled
+        refresh cron) changed it on disk since our last load/save."""
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return
+        if self._last_mtime is not None and mtime != self._last_mtime:
+            self.archive.reload()
+            LOGGER.info("canon archive reloaded (external change)")
+        self._last_mtime = mtime
 
     def preflight(self, task: str, task_id: str, session_id: str) -> Dict[str, Any]:
         with self.lock:
+            self._reload_if_stale()
             result = self.archive.preflight(task, limit=5)
             top_score = max((item["score"] for item in result["candidates"]), default=0.0)
             candidates = [
                 item for item in result["candidates"]
                 if (
                     not item.get("requires_authorization")
-                    and item["score"] >= 0.45
+                    and item["score"] >= 0.10
                     and item["score"] >= top_score * 0.7
                 )
             ][:3]
@@ -90,7 +183,20 @@ class CanonHermesRuntime:
                 "used": set(),
             }
             self.archive.save()
-            return result
+            try:
+                self._last_mtime = self.path.stat().st_mtime
+            except OSError:
+                pass
+        # Reconcile ledger with filesystem (outside the lock): a skill Canon
+        # marks loadable but whose files still sit under skills/.archive/ cannot
+        # be resolved by skill_view. Restore revived + loadable candidates.
+        to_restore = set(result.get("revived", []))
+        to_restore.update(
+            item["skill"] for item in candidates if item.get("action") == "load"
+        )
+        for name in to_restore:
+            self._ensure_live(name)
+        return result
 
     def mark_loaded(self, task_id: str, name: str) -> None:
         if not name:
@@ -196,8 +302,13 @@ def register(ctx: Any) -> None:
 
     def pre_tool_call(tool_name: str, args: dict, task_id: str = "", **kwargs: Any):
         del kwargs
-        reason = runtime.block_reason(task_id, tool_name)
-        return {"action": "block", "message": reason} if reason else None
+        # Soft-reminder mode: preflight candidates are still injected via
+        # pre_llm_call (the "[Canon skill preflight] ..." context block), but we
+        # no longer hard-block execution tools. This avoids the fail-closed
+        # deadlock where toolset-restricted contexts (e.g. cron jobs without
+        # skill_view) could never satisfy the "load the skill first" gate.
+        _reason = runtime.block_reason(task_id, tool_name)
+        return None
 
     def post_tool_call(tool_name: str, args: dict, result: str, task_id: str = "", **kwargs: Any):
         del kwargs
